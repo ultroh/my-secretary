@@ -211,6 +211,51 @@ button:active {
   .reminder-card { grid-column: span 4; }
   .stat-card { height: auto; aspect-ratio: 1 / 1; }
 }
+
+/* ── 서버 연결 안내 한 줄 ── */
+#app-notice {
+  display: none; text-align: center; font-size: 11px; font-weight: 700;
+  color: var(--dynamic-text-color); opacity: 0.7; margin: 10px 4px 0; line-height: 1.4;
+}
+
+/* ── 인증 코드 입력 창 ── */
+.auth-overlay {
+  position: fixed; inset: 0; z-index: 9999;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: calc(env(safe-area-inset-top) + 16vh) 24px 24px;
+  overflow-y: auto;
+  -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+}
+.auth-overlay[hidden] { display: none; }
+
+.auth-card {
+  width: 100%; max-width: 340px;
+  background: var(--card-bg); border-radius: 12px;
+  border-top: 5px solid var(--dynamic-border);
+  padding: 18px 16px 14px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.35);
+  text-align: center;
+}
+.auth-title { font-size: 13px; font-weight: 900; color: var(--dynamic-btn-main); letter-spacing: 0.5px; }
+.auth-desc { font-size: 12px; line-height: 1.55; color: #666; font-weight: 600; margin: 8px 0 12px; }
+.auth-card input { margin-top: 0; height: 38px; font-size: 14px; letter-spacing: 0.5px; }
+#auth-submit {
+  width: 100%; height: 38px; margin-top: 10px;
+  background-color: var(--dynamic-btn-main); color: #fff; font-size: 13px;
+}
+.auth-error { min-height: 15px; margin-top: 8px; font-size: 11px; font-weight: 700; color: var(--mini-red); }
+#auth-cancel {
+  display: none; background: transparent; color: #999;
+  font-size: 11px; font-weight: 700; height: auto; padding: 4px 10px; margin-top: 2px;
+}
+
+/* ── 인증 코드 변경 (작게, 아래쪽) ── */
+.app-footer { text-align: center; margin-top: 10px; }
+.app-footer button {
+  background: transparent; color: var(--dynamic-text-color); opacity: 0.35;
+  font-size: 10px; font-weight: 700; padding: 6px 10px; height: auto;
+}
 </style>
 
 <script>
@@ -282,14 +327,166 @@ applyTimeBasedThemeFixed();
       <button class="btn-fuel" onclick="recordAction('addFuel', this)">주유 기록</button>
     </div>
   </div>
+
+  <div id="app-notice"></div>
+  <div class="app-footer">
+    <button onclick="openAuthModal('change')">🔑 인증 코드 변경</button>
+  </div>
+</div>
+
+<!-- 인증 코드 입력 창 -->
+<div class="auth-overlay" id="auth-overlay" hidden>
+  <div class="auth-card">
+    <div class="auth-title">🔐 인증 코드</div>
+    <p class="auth-desc" id="auth-desc">인증 코드를 한 번만 입력하면<br>이 기기에서는 계속 기억해요.</p>
+    <input type="password" id="auth-input" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="비밀번호" onkeydown="if(event.key==='Enter') submitAuth()">
+    <button id="auth-submit" onclick="submitAuth()">확인</button>
+    <div class="auth-error" id="auth-error"></div>
+    <button id="auth-cancel" onclick="closeAuthModal()">닫기</button>
+  </div>
 </div>
 
 <script>
-const GAS_URL = 'https://script.google.com/macros/s/AKfycbzLWAe2d1nzDkIHC0sofc17vqREcy3hQxHewu0dTkhSlDAYYICv-twP1RiDwFux5xiinA/exec'; 
+/* ============================================================
+   ① 토큰 인증이 적용된 Apps Script 배포 URL입니다.
+      (주소가 바뀌면 이 줄만 교체)
+   ============================================================ */
+const GAS_URL = 'https://script.google.com/macros/s/AKfycbwKPmPF7KJs9w1r4zReSsu3KLab-5HYjPAtMcnz1O-SzcLmkOoBfAH0gpnGT5_f3XwSOQ/exec';
+
+/* ============================================================
+   ② 인증 코드(토큰) : 처음 한 번 입력하면 이 기기에 저장됩니다.
+   ============================================================ */
+const TOKEN_KEY = 'my_secretary_token';
+
+function getToken() {
+  try { return (localStorage.getItem(TOKEN_KEY) || '').trim(); } catch (e) { return ''; }
+}
+function saveToken(t) {
+  try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+}
+function clearToken() {
+  try { localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+}
+
+/* 서버 응답이 '인증 실패'인지 판별 */
+function isUnauthorized(data) {
+  if (!data || typeof data !== 'object') return false;
+  const err = String(data.error || '').toLowerCase();
+  const st = String(data.status || '').toLowerCase();
+  return err === 'unauthorized' || st === 'unauthorized';
+}
+
+/* 모든 서버 요청은 이 함수를 거칩니다 (토큰 자동 첨부) */
+function gasRequest(action, params) {
+  const qs = new URLSearchParams();
+  qs.set('action', action);
+  Object.keys(params || {}).forEach(k => qs.set(k, params[k]));
+  qs.set('token', getToken());
+  qs.set('_t', Date.now());
+
+  return fetch(`${GAS_URL}?${qs.toString()}`, { cache: 'no-store' })
+    .then(res => res.text())
+    .then(text => {
+      let data;
+      try { data = JSON.parse(text); } catch (e) { throw new Error('bad_response'); }
+      if (isUnauthorized(data)) {
+        clearToken();
+        openAuthModal('expired');
+        throw new Error('unauthorized');
+      }
+      return data;
+    });
+}
+
+/* 화면 아래 안내 한 줄 */
+function showNotice(msg) {
+  const el = document.getElementById('app-notice');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.style.display = msg ? 'block' : 'none';
+}
+
+/* ── 인증 코드 입력 창 ── */
+let authMode = 'first'; // 'first' | 'change' | 'expired'
+
+function openAuthModal(mode) {
+  const overlay = document.getElementById('auth-overlay');
+  if (!overlay) return;
+  if (!overlay.hidden) return; // 이미 열려 있으면 그대로 둠
+
+  authMode = mode || 'first';
+  const desc = document.getElementById('auth-desc');
+  const err = document.getElementById('auth-error');
+  const input = document.getElementById('auth-input');
+  const cancel = document.getElementById('auth-cancel');
+
+  err.textContent = '';
+  input.value = '';
+  cancel.style.display = (authMode === 'first') ? 'none' : 'inline-block';
+  if (authMode === 'expired') {
+    desc.innerHTML = '저장된 인증 코드가 서버에서 거부됐어요.<br>다시 입력해 주세요.';
+  } else if (authMode === 'change') {
+    desc.innerHTML = '새 인증 코드를 입력하면<br>이 기기에 저장된 값이 바뀝니다.';
+  } else {
+    desc.innerHTML = '인증 코드를 한 번만 입력하면<br>이 기기에서는 계속 기억해요.';
+  }
+  overlay.hidden = false;
+  setTimeout(() => input.focus(), 60);
+}
+
+function closeAuthModal() {
+  const overlay = document.getElementById('auth-overlay');
+  if (overlay) overlay.hidden = true;
+}
+
+/* 입력한 코드가 서버에서 통과하는지 확인 (저장은 아직 안 함) */
+function checkTokenRemote(token) {
+  const qs = new URLSearchParams({ action: 'getInitialData', token: token, _t: Date.now() });
+  return fetch(`${GAS_URL}?${qs.toString()}`, { cache: 'no-store' })
+    .then(res => res.text())
+    .then(text => {
+      let data;
+      try { data = JSON.parse(text); } catch (e) { throw new Error('bad_response'); }
+      return !isUnauthorized(data);
+    });
+}
+
+function submitAuth() {
+  const input = document.getElementById('auth-input');
+  const err = document.getElementById('auth-error');
+  const btn = document.getElementById('auth-submit');
+  const token = (input.value || '').trim();
+
+  if (!token) { err.textContent = '인증 코드를 입력해 주세요.'; return; }
+
+  err.textContent = '';
+  btn.disabled = true;
+  btn.classList.add('loading');
+
+  checkTokenRemote(token)
+    .then(ok => {
+      btn.disabled = false;
+      btn.classList.remove('loading');
+      if (!ok) {
+        err.textContent = '인증 코드가 맞지 않아요.';
+        input.focus();
+        input.select();
+        return;
+      }
+      saveToken(token);
+      closeAuthModal();
+      showNotice('');
+      loadInitialData();
+    })
+    .catch(() => {
+      btn.disabled = false;
+      btn.classList.remove('loading');
+      err.textContent = '서버에 연결하지 못했어요. 잠시 후 다시 시도해 주세요.';
+    });
+}
 
 function loadInitialData() {
-  fetch(`${GAS_URL}?action=getInitialData&_t=${Date.now()}`)
-    .then(res => res.json())
+  gasRequest('getInitialData')
     .then(res => {
       if (res.status === 'success') {
         const d = res.data;
@@ -327,7 +524,7 @@ function loadInitialData() {
             e.stopPropagation();
             div.classList.toggle('highlighted');
             if(navigator.vibrate) navigator.vibrate(50);
-            fetch(`${GAS_URL}?action=toggleHighlight&text=${encodeURIComponent(text)}`);
+            gasRequest('toggleHighlight', { text: text }).catch(() => {});
           };
 
           const textField = div.querySelector('.text');
@@ -340,13 +537,18 @@ function loadInitialData() {
         });
         new Sortable(list, { handle: '.drag-handle', animation: 150, onEnd: saveOrder });
       }
+    })
+    .catch(e => {
+      if (e && e.message === 'unauthorized') return;
+      showNotice('⚠️ 서버에 연결하지 못했어요. 배포 URL을 확인해 주세요.');
     });
 }
 
-function loadAll() { 
-  loadInitialData(); 
-  renderWeekDots(); 
-  initResizeHandler(); 
+function bootApp() {
+  renderWeekDots();
+  initResizeHandler(); // 한 번만 등록 (인증 후 다시 호출해도 중복되지 않게)
+  if (!getToken()) { openAuthModal('first'); return; }
+  loadInitialData();
 }
 
 // 2. 타이틀 터치 시 '활짝 펼치기 ↔ 기본 사이즈' 전환 함수
@@ -412,7 +614,7 @@ function initResizeHandler() {
       list.dataset.savedHeight = finalHeight + 'px'; 
       
       // 앱을 재시작해도 이 사이즈가 고정되도록 서버에 저장
-      fetch(`${GAS_URL}?action=setReminderHeight&height=${finalHeight}`);
+      gasRequest('setReminderHeight', { height: finalHeight }).catch(() => {});
     }
   };
 
@@ -452,11 +654,11 @@ function toggleMedication() {
   const titleEl = document.getElementById('log-it-title');
   const nextState = !titleEl.classList.contains('rainbow-theme');
   titleEl.classList.toggle('rainbow-theme');
-  fetch(`${GAS_URL}?action=toggleMedication&state=${nextState}`).then(() => loadData());
+  gasRequest('toggleMedication', { state: nextState }).then(() => loadData()).catch(() => {});
 }
 
 function loadData() {
-  fetch(`${GAS_URL}?action=getData&_t=${Date.now()}`).then(res => res.json()).then(res => {
+  gasRequest('getData').then(res => {
     if(res.status === 'success') {
       const d = res.data;
       const titleEl = document.getElementById('log-it-title');
@@ -469,11 +671,13 @@ function loadData() {
       document.getElementById('carwash-status').innerHTML = `<span class="status-main" style="white-space: nowrap; font-size: 15px; letter-spacing: -0.5px;">${(d.carWash || 0).toLocaleString()}원/12,000원</span>`;
       document.getElementById('hair-status').innerHTML = getHaircutStatus(d.hairCutDate);
     }
+  }).catch(e => {
+    if (e && e.message !== 'unauthorized') showNotice('⚠️ 서버와 연결하지 못했어요.');
   });
 }
 
 function loadTodos(){
-  fetch(`${GAS_URL}?action=getTodos&_t=${Date.now()}`).then(res => res.json()).then(res => {
+  gasRequest('getTodos').then(res => {
     const list = document.getElementById('todo-list'); list.innerHTML = '';
     const todos = res.todos.list;
     const highlighted = res.todos.highlighted;
@@ -488,7 +692,7 @@ function loadTodos(){
         e.stopPropagation();
         div.classList.toggle('highlighted');
         if(navigator.vibrate) navigator.vibrate(50);
-        fetch(`${GAS_URL}?action=toggleHighlight&text=${encodeURIComponent(text)}`);
+        gasRequest('toggleHighlight', { text: text }).catch(() => {});
       };
 
       const textField = div.querySelector('.text');
@@ -507,45 +711,51 @@ function loadTodos(){
         list.style.height = Math.max(list.scrollHeight, parseInt(list.dataset.savedHeight || '120', 10)) + 'px';
       }
     }, 50);
-  });
+  }).catch(() => {});
 }
 
 function recordAction(action, btn){ 
   btn.disabled = true; 
   btn.classList.add('loading');
-  fetch(`${GAS_URL}?action=${action}`).then(res => res.json()).then(data => {
+  gasRequest(action).then(data => {
     btn.disabled = false;
     btn.classList.remove('loading');
     if(data.message) alert(data.message); 
     loadData(); 
-  }); 
+  }).catch(() => {
+    btn.disabled = false;
+    btn.classList.remove('loading');
+  });
 }
 
-function recordHairCut(){ const v = document.getElementById('hairDateVal').value; if(!v) return; fetch(`${GAS_URL}?action=setHairCut&dateVal=${v}`).then(() => loadData()); }
-function recordCarWash(){ const a = prompt("차감할 금액:"); if (a) fetch(`${GAS_URL}?action=useCarWash&amount=${a.replace(/[^0-9]/g, '')}`).then(() => loadData()); }
+function recordHairCut(){ const v = document.getElementById('hairDateVal').value; if(!v) return; gasRequest('setHairCut', { dateVal: v }).then(() => loadData()).catch(() => {}); }
+function recordCarWash(){ const a = prompt("차감할 금액:"); if (a) gasRequest('useCarWash', { amount: a.replace(/[^0-9]/g, '') }).then(() => loadData()).catch(() => {}); }
 
 function addTodo(btn){ 
   const v = document.getElementById('todo-input').value; 
   if(!v) return; 
   btn.disabled=true; 
   btn.classList.add('loading-add');
-  fetch(`${GAS_URL}?action=addTodo&text=${encodeURIComponent(v)}`).then(() => { 
+  gasRequest('addTodo', { text: v }).then(() => { 
     btn.disabled=false; 
     btn.classList.remove('loading-add'); 
     document.getElementById('todo-input').value=''; 
     loadTodos(); 
+  }).catch(() => {
+    btn.disabled=false; 
+    btn.classList.remove('loading-add'); 
   }); 
 }
 
 function deleteTodo(idx, btn){ 
   btn.disabled=true; 
   btn.classList.add('loading-del');
-  fetch(`${GAS_URL}?action=deleteTodo&index=${idx}`).then(() => loadTodos()); 
+  gasRequest('deleteTodo', { index: idx }).then(() => loadTodos()).catch(() => { btn.disabled=false; btn.classList.remove('loading-del'); }); 
 }
 
 function saveOrder() { 
   const items = Array.from(document.querySelectorAll('.todo-item span.text')).map(s => s.innerText).reverse();
-  fetch(`${GAS_URL}?action=updateTodoOrder&data=${encodeURIComponent(JSON.stringify(items))}`);
+  gasRequest('updateTodoOrder', { data: JSON.stringify(items) }).catch(() => {});
 }
 
 function getHaircutStatus(dStr) {
@@ -553,7 +763,7 @@ function getHaircutStatus(dStr) {
   const diff = Math.floor((new Date() - new Date(dStr.replace(/[.\s]+/g, '-'))) / 86400000);
   return `<span class="status-main">D+${diff}</span><span class="status-sub">(${Math.floor(diff/7)+1}주차)</span>`;
 }
-window.onload = loadAll;
+window.onload = bootApp;
 </script>
 </body>
 </html>
